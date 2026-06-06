@@ -1,0 +1,25 @@
+# raw data and model outputs - too large for github
+data/
+models/
+
+# api keys - never upload this
+.env
+
+# python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# virtual environment
+venv/
+env/
+.venv/
+
+# vs code
+.vscode/
+*.code-workspace
+
+# windows junk
+Thumbs.db
+desktop.ini

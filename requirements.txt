@@ -1,0 +1,24 @@
+# core data
+yfinance>=0.2.40
+pandas>=2.2.0
+numpy>=1.26.0
+
+# technical indicators
+ta>=0.11.0
+
+# machine learning
+scikit-learn>=1.4.0
+xgboost>=2.0.0
+
+# deep learning (optional - needed for LSTM only)
+tensorflow>=2.16.0
+
+# sentiment analysis
+textblob>=0.18.0
+requests>=2.31.0
+
+# excel export
+openpyxl>=3.1.0
+
+# api key loading
+python-dotenv>=1.0.0

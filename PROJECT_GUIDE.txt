@@ -1,0 +1,495 @@
+==============================================================
+  STOCK ANALYSIS SYSTEM - PROJECT GUIDE
+  Sumedha's Portfolio Project
+  Path: C:\Users\sumed\OneDrive\Desktop\Stocks new
+==============================================================
+
+HOW TO RUN THE PROJECT
+----------------------
+Open a terminal in the project folder and run:
+
+    python run_all.py
+
+This runs all 5 phases in order. To run a single phase:
+
+    python phase1_data_collection.py
+    python phase2_feature_engineering.py
+    python phase3_ml_models.py
+    python phase4_portfolio_backtest.py
+    python create_excel_exports.py
+
+If you hit a NumPy error, run this first:
+    pip install "numpy<2" --upgrade
+    pip install xgboost scikit-learn --upgrade
+
+
+==============================================================
+PHASE 1 - DATA COLLECTION  (phase1_data_collection.py)
+==============================================================
+
+What it does:
+  Downloads daily OHLCV stock data from Yahoo Finance for the
+  tickers defined in the TICKERS list, then fetches news
+  headlines and scores each one for sentiment polarity.
+
+Key settings at the top of the file:
+  TICKERS    - list of stock symbols to track
+  START_DATE - how far back to pull data
+  INTERVAL   - "1d" for daily, "1h" for hourly
+  NEWS_DAYS  - how many days of news headlines to pull
+  NEWS_API_KEY - set this in a .env file (free from newsapi.org)
+
+Functions:
+  get_prices(ticker)
+    - calls yfinance to download OHLCV data
+    - returns a DataFrame with Date, Open, High, Low, Close, Volume
+
+  get_sentiment(ticker)
+    - hits the NewsAPI endpoint for recent headlines
+    - runs each headline through TextBlob to get a polarity score
+    - -1.0 = very negative, 0 = neutral, +1.0 = very positive
+
+  get_info(ticker)
+    - pulls static company info: sector, market cap, P/E ratio etc.
+    - useful for the Power BI slicer filters
+
+Output files:
+  data/raw/raw_prices.csv    - all OHLCV data combined
+  data/raw/raw_sentiment.csv - headlines with sentiment scores
+  data/raw/stock_info.csv    - company metadata
+
+
+==============================================================
+PHASE 2 - FEATURE ENGINEERING  (phase2_feature_engineering.py)
+==============================================================
+
+What it does:
+  Reads the raw price data and computes 25+ technical indicators.
+  These become the input features for the ML models in Phase 3.
+
+Why we compute these features:
+  Raw prices don't tell the model much. Derived indicators like
+  RSI tell the model whether a stock is overbought or oversold.
+  MACD tells it about momentum. Bollinger Bands tell it about
+  volatility. The model learns which combinations predict future
+  price direction.
+
+Key functions:
+  add_indicators(df)
+    - computes all technical indicators using the 'ta' library
+    - SMA / EMA : simple and exponential moving averages
+                  tell us if price is trending up or down
+    - RSI       : 0-100 scale. below 30 = oversold, above 70 = overbought
+    - MACD      : momentum indicator. positive = bullish momentum
+    - Bollinger Bands: price channel showing volatility
+    - ATR       : Average True Range = daily volatility in price units
+    - ATR_Pct   : ATR divided by price = volatility as a % of price
+                  very important for Phase 4 stop-loss sizing
+    - OBV       : On Balance Volume = tracks volume flow in/out
+    - Stochastic: another momentum oscillator similar to RSI
+
+  make_labels(df)
+    - creates the BUY/HOLD/SELL label for each day
+    - uses adaptive threshold: threshold = median absolute daily return
+      for that specific ticker
+    - this keeps BUY/HOLD/SELL roughly balanced (~33% each)
+    - without this, HOLD dominates and the model learns nothing useful
+    - Label: 2=BUY, 1=HOLD, 0=SELL (next day's actual movement)
+
+Output files:
+  data/features/features.csv        - all indicators + labels
+  data/features/features_scaled.csv - same but 0-1 scaled for LSTM
+
+
+==============================================================
+PHASE 3 - ML MODELS  (phase3_ml_models.py)
+==============================================================
+
+What it does:
+  Trains three different ML models on the features from Phase 2
+  and generates BUY/SELL/HOLD predictions for the test period.
+
+The three models:
+
+  Random Forest (train_rf)
+    - builds 300 decision trees and takes a majority vote
+    - handles class imbalance with class_weight="balanced"
+    - very interpretable: feature_importances shows which
+      indicators matter most (great for Power BI chart)
+    - usually the most reliable model on small datasets
+
+  XGBoost (train_xgb)
+    - gradient boosted trees - often more accurate than RF
+    - sample_weight uses square-root of inverse frequency
+      to balance BUY/HOLD/SELL without being too aggressive
+    - reg_alpha + reg_lambda = L1/L2 regularisation to prevent
+      the "only predicts one class" collapse we saw earlier
+
+  LSTM (train_lstm)
+    - recurrent neural network that sees sequences of 10 days
+    - it learns temporal patterns, not just today's numbers
+    - simplified architecture (one LSTM layer of 64 units)
+      because we don't have enough data for deeper networks
+    - skipped automatically if TensorFlow is not installed
+
+Important design decision - chronological split:
+  We split 80% train / 20% test IN TIME ORDER.
+  The test set is always the MOST RECENT data.
+  This prevents look-ahead bias - the model never sees the
+  future when being trained. Many tutorials get this wrong.
+
+Ensemble signal:
+  Final signal = majority vote of RF + XGB + LSTM predictions.
+  If 2 or more models say BUY, the ensemble says BUY.
+
+Output files:
+  models/rf_AAPL.pkl etc.         - saved model files
+  data/signals/signals.csv        - predictions + probabilities
+  data/signals/model_metrics.csv  - accuracy, F1 per model
+  data/signals/feature_importance.csv - which features matter
+
+
+==============================================================
+PHASE 4 - PORTFOLIO BACKTEST  (phase4_portfolio_backtest.py)
+==============================================================
+
+What it does:
+  Simulates trading the ML signals with a single shared $10,000
+  portfolio across all 4 tickers simultaneously.
+
+Why portfolio-based instead of per-ticker:
+  In reality you don't have separate $10k pools for each stock.
+  You have one pool. The portfolio backtester:
+  - manages shared cash
+  - limits max open positions to 2 at once
+  - allocates 40% of available cash per new position
+  - tracks daily portfolio value (NAV) across all holdings
+
+Key settings:
+  CAPITAL         = 10000  - starting capital
+  MAX_POSITIONS   = 2      - max stocks held at once
+  ALLOC_PER_TRADE = 0.40   - 40% of cash per trade
+  TAKE_PROFIT     = 0.06   - exit at 6% gain
+  ATR_MULTI       = 2.0    - stop = 2x current ATR_Pct
+  MAX_HOLD        = 10     - force exit after 10 trading days
+  MIN_CONF        = 0.45   - only trade if RF_Prob_BUY >= 45%
+
+ATR-adaptive stop-loss:
+  Instead of a fixed % stop, we use 2x the ATR_Pct.
+  NVDA naturally moves 3-4% per day so it gets a ~6-8% stop.
+  AAPL only moves 1-2% per day so it gets a ~2-4% stop.
+  This prevents getting stopped out by normal daily noise.
+
+run_portfolio(df_all) - the main simulation loop:
+  1. Sort all signals by date
+  2. Each day: check exits for all open positions first
+     - stop-loss, take-profit, max hold, sell signal
+  3. Then scan for new BUY entries if capacity allows
+     - ranked by confidence (strongest signal first)
+  4. Record daily NAV = cash + mark-to-market open positions
+
+buy_and_hold_benchmark:
+  Buys equal amounts of all 4 stocks on day 1, holds forever.
+  This is the fair comparison for any active strategy.
+
+Key metrics explained:
+  Sharpe Ratio   - return / risk. above 1.0 is good.
+  Max Drawdown   - worst loss from peak to trough. keep < 10%.
+  Profit Factor  - gross wins / gross losses. above 1.0 = profitable.
+  Expectancy     - average $ gained per trade. must be positive.
+  Calmar Ratio   - annualised return / max drawdown. higher = better.
+
+Output files:
+  data/backtest/portfolio_nav.csv      - daily portfolio value
+  data/backtest/trade_log.csv          - every trade with P&L
+  data/backtest/portfolio_metrics.csv  - summary statistics
+
+
+==============================================================
+EXCEL FILES - INTENTIONAL ISSUES TO FIX IN POWER BI
+==============================================================
+
+This section lists every intentional data quality issue in
+each Excel file. Fix these in Power Query to demonstrate your
+Power BI skills to employers or clients.
+
+------------------------------------------------------------
+01_raw_stock_prices.xlsx
+------------------------------------------------------------
+Issues:
+  1. Column header " Volume" has a leading space
+     Fix: Transform > Trim in Power Query on column names
+
+  2. Mixed date formats - some rows use MM/DD/YYYY, most use
+     YYYY-MM-DD format
+     Fix: Change Type > Using Locale > English (United States)
+
+  3. Ticker column has company names instead of tickers on some
+     rows: "Apple Inc", "Microsoft", "Nvidia Corp", "Tesla Inc"
+     Fix: Replace Values for each company name -> ticker symbol
+
+  4. "Notes" column is completely empty - serves no purpose
+     Fix: Remove Columns
+
+  5. 3 completely blank rows scattered in the data
+     Fix: Remove Blank Rows (Home > Remove Rows > Remove Blank Rows)
+
+------------------------------------------------------------
+02_trading_signals.xlsx (All Signals tab)
+------------------------------------------------------------
+Issues:
+  1. Ensemble Signal has inconsistent casing: BUY, buy, Buy
+     Fix: Transform > Uppercase on Signal column
+
+  2. RSI column has some values stored as text ("45.2" not 45.2)
+     Fix: Change Type > Decimal Number
+     Power BI will show errors - replace errors with null
+
+  3. ~5 duplicate rows in each sheet
+     Fix: Home > Remove Rows > Remove Duplicates
+
+  4. "Unnamed" column at the far right - completely empty
+     Fix: Remove Columns
+
+  5. Some Date values are "N/A" strings instead of actual dates
+     Fix: Replace Values "N/A" -> null, then Change Type Date
+
+------------------------------------------------------------
+03_trade_log.xlsx
+------------------------------------------------------------
+Issues:
+  1. PnL USD column mixes numeric values and "$120.50" strings
+     Fix: Transform > Replace "$" with "" then Change Type Decimal
+
+  2. Result column has "W" and "L" instead of WIN/LOSS sometimes
+     Fix: Replace Values: "W" -> "WIN", "L" -> "LOSS"
+
+  3. Ticker column has lowercase on some rows: "aapl", "msft"
+     Fix: Transform > Uppercase on Ticker column
+
+  4. A duplicate header row appears halfway through the data
+     Fix: Filter out rows where Ticker = "Ticker"
+
+  5. Entry Date and Exit Date are swapped on a few rows
+     (Exit Date < Entry Date)
+     Fix: Add Custom Column to flag where ExitDate < EntryDate,
+     then review those rows
+
+------------------------------------------------------------
+04_portfolio_performance.xlsx
+------------------------------------------------------------
+Issues:
+  1. Portfolio Value stored as text for the first 10 rows
+     Fix: Change Type > Decimal Number (errors will appear for
+     text rows - replace errors with null or previous value)
+
+  2. BH Value has missing/blank cells every ~15 rows
+     Fix: Transform > Fill Down to forward-fill the blanks
+
+  3. Open Positions has "None" string instead of 0 sometimes
+     Fix: Replace Values "None" -> 0, then Change Type Integer
+
+  4. Subtotal rows (showing "--- PERIOD SUBTOTAL ---") are
+     mixed into the data rows
+     Fix: Filter > remove rows where Date does not contain "-"
+     or filter where Portfolio Value is null
+
+  5. One full week of dates is missing from the series (gap)
+     This is realistic - weekends and market holidays are missing.
+     Demonstrate awareness: add a note in your report.
+
+------------------------------------------------------------
+05_model_comparison.xlsx
+------------------------------------------------------------
+Issues:
+  1. Accuracy column has some values like 45.2 (should be 0.452)
+     These were accidentally stored as percentages x100
+     Fix: Add Custom Column = if [Accuracy] > 1 then
+     [Accuracy]/100 else [Accuracy]
+
+  2. Model column has trailing spaces: "Random Forest   "
+     Fix: Transform > Trim on Model column
+
+  3. Macro F1 column has blank/null cells on some rows
+     Fix: Replace null with 0 or use Fill Down
+
+  4. Ticker names inconsistent: "AAPL" vs "aapl" vs "Apple"
+     Fix: Uppercase ticker, then replace company names
+
+  5. Summary (Pivot) sheet has columns in a different order
+     than the main sheet
+     Fix: In Power Query, reorder columns to match
+     or handle by selecting specific columns only
+
+
+==============================================================
+POWER BI SETUP - STEP BY STEP
+==============================================================
+
+STEP 1: Import Excel files
+  Get Data > Excel Workbook > select each file from excel_exports/
+  Import these tables:
+    01_raw_stock_prices     -> rename: StockPrices
+    02_trading_signals      -> rename: Signals (All Signals tab)
+    03_trade_log            -> rename: TradeLog
+    04_portfolio_performance-> rename: PortfolioNAV
+    05_model_comparison     -> rename: ModelMetrics
+
+STEP 2: Clean each table in Power Query
+  Use the intentional issues listed above to demonstrate
+  your data cleaning skills. Do all cleaning in Power Query
+  before loading to the model.
+
+STEP 3: Create a Date table (new table in Power BI)
+  DateTable = CALENDAR(DATE(2023,1,1), DATE(2025,12,31))
+  Add columns:
+    Year  = YEAR([Date])
+    Month = FORMAT([Date], "MMM YYYY")
+    Week  = WEEKNUM([Date])
+    Quarter = "Q" & FORMAT([Date], "Q YYYY")
+
+STEP 4: Build relationships (Model View)
+  Signals[Date]        -> DateTable[Date]  (Many-to-one)
+  TradeLog[EntryDate]  -> DateTable[Date]  (Many-to-one)
+  PortfolioNAV[Date]   -> DateTable[Date]  (Many-to-one)
+  Signals[Ticker]      -> StockPrices[Ticker] (Many-to-one)
+  TradeLog[Ticker]     -> StockPrices[Ticker] (Many-to-one)
+  ModelMetrics[Ticker] -> StockPrices[Ticker] (Many-to-one)
+
+STEP 5: DAX Measures
+  Create these in Home > New Measure
+
+  Total Return % =
+  VAR final = LASTNONBLANK(PortfolioNAV[Portfolio Value], 1)
+  RETURN DIVIDE(final - 10000, 10000) * 100
+
+  Win Rate % =
+  DIVIDE(
+    COUNTROWS(FILTER(TradeLog, TradeLog[Result] = "WIN")),
+    COUNTROWS(TradeLog)
+  ) * 100
+
+  Profit Factor =
+  VAR wins   = CALCULATE(SUM(TradeLog[PnL USD]),
+                TradeLog[Result] = "WIN")
+  VAR losses = ABS(CALCULATE(SUM(TradeLog[PnL USD]),
+                TradeLog[Result] = "LOSS"))
+  RETURN DIVIDE(wins, losses)
+
+  Sharpe Ratio =
+  AVERAGE(PortfolioNAV[Daily Return %]) /
+  STDEV.P(PortfolioNAV[Daily Return %]) * SQRT(252)
+
+  Signal Accuracy % =
+  DIVIDE(
+    COUNTROWS(FILTER(Signals,
+      Signals[Ensemble Signal] = Signals[LabelText])),
+    COUNTROWS(Signals)
+  ) * 100
+
+  Best Trade =
+  MAX(TradeLog[PnL USD])
+
+  Worst Trade =
+  MIN(TradeLog[PnL USD])
+
+  Avg Holding Days =
+  AVERAGE(TradeLog[Hold Days])
+
+  Strategy vs BH =
+  VAR strat = [Total Return %]
+  VAR bh = DIVIDE(
+    LASTNONBLANK(PortfolioNAV[BH Value],1) - 10000, 10000) * 100
+  RETURN strat - bh
+
+STEP 6: Dashboard pages to build
+  Page 1 - Portfolio Overview
+    - KPI cards: Total Return, Sharpe, Win Rate, Profit Factor
+    - Line chart: Portfolio Value vs BH Value over time
+    - Area chart: Drawdown % over time
+    - Slicer: Date range
+
+  Page 2 - Trade Analysis
+    - Table: full trade log with conditional formatting
+      (green = WIN, red = LOSS)
+    - Bar chart: P&L by ticker
+    - Pie chart: Exit reason breakdown
+    - Scatter: Entry Price vs P&L
+    - KPI: Best Trade, Worst Trade, Avg Hold Days
+
+  Page 3 - Signal Dashboard
+    - Line + RSI overlay chart per ticker
+    - Stacked bar: BUY/HOLD/SELL mix by ticker and month
+    - Scatter: RSI vs MACD coloured by signal
+    - Card: Signal Accuracy %
+    - Slicer: Ticker, Signal Type
+
+  Page 4 - Model Comparison
+    - Clustered bar: Accuracy by model and ticker
+    - Bar: F1 scores (BUY/SELL/HOLD) per model
+    - Table: full metrics with conditional formatting
+    - Bar: Feature Importance (top 10 features)
+
+  Page 5 - Technical Indicators
+    - Candlestick chart (install from AppSource)
+    - Bollinger Bands (line chart with Close + BB_Upper + BB_Lower)
+    - RSI gauge with reference lines at 30 and 70
+    - MACD histogram
+    - Slicer: Ticker, Date range
+
+POWER BI COLOUR THEME (copy into View > Themes > Customize):
+  BUY signals  : #22C55E (green)
+  SELL signals : #EF4444 (red)
+  HOLD signals : #94A3B8 (grey)
+  Accent       : #3B82F6 (blue)
+  Background   : #F8FAFC (off-white)
+
+
+==============================================================
+WHAT TO SAY IN YOUR PORTFOLIO PRESENTATION
+==============================================================
+
+1. "I built an end-to-end ML pipeline that ingests live stock
+   data, engineers 25 technical indicators, trains three models
+   (Random Forest, XGBoost, LSTM), and backtests the signals
+   with real risk management on a shared $10,000 portfolio."
+
+2. "I used an ATR-adaptive stop-loss rather than a fixed
+   percentage because volatile stocks like NVDA get stopped
+   out by normal daily noise at 3%. The ATR-based approach
+   sizes the stop to each ticker's own volatility."
+
+3. "The biggest challenge was class imbalance. With a fixed
+   label threshold, 60%+ of rows were labelled HOLD and the
+   models just predicted HOLD all the time. I solved this with
+   an adaptive threshold based on each ticker's median daily
+   return, which balanced BUY/HOLD/SELL to roughly 33% each."
+
+4. "In Power BI, I cleaned five Excel files with real data
+   quality issues: mixed date formats, inconsistent labels,
+   text-stored numbers, duplicates and missing values. I used
+   Power Query for all transformations and built DAX measures
+   for Sharpe ratio, profit factor and signal accuracy."
+
+
+==============================================================
+KNOWN LIMITATIONS (be honest about these)
+==============================================================
+
+- Daily bar data only. Day trading usually needs minute-level
+  data. Daily is good enough for swing trading (2-10 day holds).
+
+- Only 2-3 years of training data. More data = better models.
+
+- Backtesting assumes you can always buy/sell at close price.
+  Real execution has wider spreads and market impact.
+
+- No short selling. Strategy is long-only.
+
+- Models are not hyperparameter-tuned. Optuna or GridSearchCV
+  would likely improve accuracy by 3-5%.
+
+- Past performance does not guarantee future results.
+  Always paper-trade before using real capital.
+
+==============================================================
